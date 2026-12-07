@@ -117,6 +117,14 @@ namespace eventcore
         // 정보를 얻지 못하면 모든 필드가 빈 CameraInfo를 반환한다.
         CameraInfo GetCameraInfo() const;
 
+        // 카메라가 보내는 원본 이벤트 스트림을 그대로 .raw 파일로 녹화하기 시작한다
+        // (Metavision::Camera::start_recording). 스트림이 돌고 있을 때만 성공한다.
+        // path는 UTF-8 인코딩(한글 등 비ASCII 경로도 허용). 실패하면 false, 원인은 LastError().
+        bool StartRecording(const std::string& utf8Path);
+
+        // StartRecording으로 시작한 녹화를 모두 멈추고 파일을 닫는다.
+        bool StopRecording();
+
         int Width() const { return m_width; }
         int Height() const { return m_height; }
 

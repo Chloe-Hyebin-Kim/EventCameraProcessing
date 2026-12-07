@@ -16,6 +16,8 @@ add_executable(EventProcessing.DiagQt
     main.cpp
     MainWindow.cpp
     MainWindow.h
+    PreviewWidget.cpp
+    PreviewWidget.h
 )
 
 target_link_libraries(EventProcessing.DiagQt PRIVATE

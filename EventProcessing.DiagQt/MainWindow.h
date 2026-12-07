@@ -29,6 +29,8 @@ namespace eventcore
 QT_BEGIN_NAMESPACE
 class QAction;
 class QCheckBox;
+class PreviewWidget;
+class QComboBox;
 class QFormLayout;
 class QGroupBox;
 class QKeyEvent;
@@ -86,6 +88,14 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    using NativeEventResult = qintptr;
+#else
+    using NativeEventResult = long;
+#endif
+    // Windows: 사용자가 창 테두리를 끄는 동안(WM_SIZING) 프리뷰가 카메라 비율을 유지하도록 창 크기를 맞춘다.
+    bool nativeEvent(const QByteArray& eventType, void* message, NativeEventResult* result) override;
 
 private slots:
     void onStartStopClicked();
@@ -154,6 +164,13 @@ private:
     void AppendLog(const QString& msg);
     void UpdateStateLabel(eventcore::ShotState state);
     void UpdateRunButtons();
+
+    // 프리뷰를 카메라 비율에 맞추는 창 크기 조정.
+    // FitWindowToCamera: 카메라 해상도(화면에 들어가면 원본 크기, 아니면 들어가는 최대 크기)로 키운다.
+    // FixPreviewAspect: 현재 크기에서 사용자가 바꾼 쪽(가로/세로)을 기준으로 나머지를 비율에 맞춘다.
+    void FitWindowToCamera();
+    void SchedulePreviewAspectFix();
+    void FixPreviewAspect();
     void DrawFrame(const cv::Mat& bgrFrame);
 
     // 현재 m_language에 맞는 쪽을 돌려준다. UI 문자열은 모두 이걸 통해서 얻는다.
@@ -318,8 +335,14 @@ private:
     bool m_manualRecording = false;
     QString m_manualRecordDir;
     int m_manualRecordFrameIndex = 0;
+    // true면 이번 수동 녹화는 RAW 파일(m_manualRecordDir가 .raw 파일 경로)로 저장 중이고,
+    // SaveManualFrame은 PNG를 쓰지 않는다.
+    bool m_manualRecordRaw = false;
 
-    QPixmap m_previewPixmap;
+    // 프리뷰 비율 유지용 상태. m_lastWindowSize는 마지막으로 맞춘 창 크기로, 사용자가 가로/세로 중
+    // 어느 쪽을 바꿨는지 판단하는 데 쓴다.
+    QSize m_lastWindowSize;
+    bool m_previewAspectFixPending = false;
     // 프리뷰 페인트 throttle용: 마지막으로 실제 화면을 그린 시각(ms, epoch). 0이면 아직 없음.
     qint64 m_lastDrawMs = 0;
 
@@ -447,9 +470,11 @@ private:
     QPushButton* m_btnStartStop = nullptr;
     QPushButton* m_btnPauseResume = nullptr;
     QPushButton* m_btnRecordSave = nullptr;
+    // 수동 녹화 형식 선택: 0 = 프레임(PNG), 1 = RAW(카메라 원본 이벤트). 녹화 중에는 바꿀 수 없다.
+    QComboBox* m_comboRecordFormat = nullptr;
     QLabel* m_labelStateCaption = nullptr;
     QLabel* m_labelState = nullptr;
-    QLabel* m_labelPreview = nullptr;
+    PreviewWidget* m_preview = nullptr;
     QListWidget* m_listLog = nullptr;
     QSlider* m_sliderPosition = nullptr;
     QLabel* m_labelTime = nullptr;

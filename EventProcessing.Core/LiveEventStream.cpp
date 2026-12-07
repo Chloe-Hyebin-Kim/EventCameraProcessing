@@ -463,6 +463,53 @@ namespace eventcore
         }
     }
 
+    bool LiveEventStream::StartRecording(const std::string& utf8Path)
+    {
+        if (!m_running)
+        {
+            m_lastError = "stream is not running";
+            return false;
+        }
+
+        try
+        {
+            if (!m_camera.start_recording(Utf8ToPath(utf8Path)))
+            {
+                m_lastError = "start_recording returned false";
+                return false;
+            }
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            m_lastError = e.what();
+            return false;
+        }
+        catch (...)
+        {
+            m_lastError = "unknown error in start_recording";
+            return false;
+        }
+    }
+
+    bool LiveEventStream::StopRecording()
+    {
+        try
+        {
+            return m_camera.stop_recording();
+        }
+        catch (const std::exception& e)
+        {
+            m_lastError = e.what();
+            return false;
+        }
+        catch (...)
+        {
+            m_lastError = "unknown error in stop_recording";
+            return false;
+        }
+    }
+
     CameraInfo LiveEventStream::GetCameraInfo() const
     {
         CameraInfo info;

@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "PreviewWidget.h"
 
 #include "Utf8Path.h"
 #include "Calibration/CalibrationImageBuilder.h"
@@ -9,6 +10,7 @@
 #include <QActionGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -29,6 +31,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScreen>
 #include <QSlider>
 #include <QTextBrowser>
 #include <QTimer>
@@ -183,6 +186,8 @@ MainWindow::MainWindow(QWidget* parent)
 
     setWindowTitle(QStringLiteral("EventProcessing.DiagQt"));
     resize(960, 640);
+    // 창이 화면에 뜬 뒤(크기가 확정된 뒤) 기본 카메라 해상도에 맞춰 키운다.
+    QTimer::singleShot(0, this, &MainWindow::FitWindowToCamera);
 
     // RAW 파일이 끝까지 재생되면 LiveEventStream이 스스로 멈추는데(실시간 재생 스트림이라
     // 자연 종료를 UI에 알려줄 콜백이 없음), 그걸 놓치면 Start/Stop 버튼 상태가 계속
@@ -200,8 +205,116 @@ MainWindow::~MainWindow()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    // 녹화 중에 창을 닫으면 먼저 녹화를 마무리한다(RAW 파일을 정상적으로 닫기 위해).
+    StopManualRecord();
     m_stream.Stop();
     QWidget::closeEvent(event);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, NativeEventResult* result)
+{
+    if (m_preview != nullptr && m_preview->isVisible())
+    {
+        // 창 전체(테두리 포함)에서 프리뷰가 아닌 부분의 크기. WM_SIZING의 사각형은 물리 픽셀이다.
+        const qreal dpr = devicePixelRatioF();
+        const QSize chromePx(
+            qRound(frameGeometry().width() * dpr) - qRound(m_preview->width() * dpr),
+            qRound(frameGeometry().height() * dpr) - qRound(m_preview->height() * dpr));
+        if (m_preview->ConstrainNativeSizing(message, chromePx))
+        {
+            *result = 1; // TRUE: 사각형을 고쳤음
+            return true;
+        }
+    }
+    return QWidget::nativeEvent(eventType, message, result);
+}
+
+void MainWindow::FitWindowToCamera()
+{
+    if (m_preview == nullptr || !isVisible() || isMaximized() || isFullScreen() || isMinimized())
+    {
+        return;
+    }
+
+    QScreen* scr = screen();
+    if (scr == nullptr)
+    {
+        return;
+    }
+
+    // 프리뷰가 아닌 부분(컨트롤, 로그, 창 테두리)의 크기를 빼고 남는 화면 안에서,
+    // 카메라 원본 해상도 이하의 가장 큰 크기로 프리뷰를 맞춘다.
+    const QRect avail = scr->availableGeometry();
+    const QSize frameChrome = frameGeometry().size() - m_preview->size();
+    const QSize maxPreview(avail.width() - frameChrome.width(), avail.height() - frameChrome.height());
+
+    QSize target = m_preview->Aspect();
+    if (target.width() > maxPreview.width() || target.height() > maxPreview.height())
+    {
+        target = m_preview->FitAspect(maxPreview);
+    }
+    target = target.expandedTo(m_preview->minimumSize());
+
+    resize(size() + (target - m_preview->size()));
+
+    // 커진 창이 화면 밖으로 나가지 않게 옮긴다.
+    const QRect fg = frameGeometry();
+    const int x = std::max(avail.left(), std::min(fg.left(), avail.right() + 1 - fg.width()));
+    const int y = std::max(avail.top(), std::min(fg.top(), avail.bottom() + 1 - fg.height()));
+    if (x != fg.left() || y != fg.top())
+    {
+        move(x, y);
+    }
+
+    m_lastWindowSize = size();
+}
+
+void MainWindow::SchedulePreviewAspectFix()
+{
+    // 레이아웃이 크기를 바꾸는 도중에 창 크기를 다시 바꾸지 않도록, 이벤트 루프로 미룬다.
+    if (m_previewAspectFixPending)
+    {
+        return;
+    }
+    m_previewAspectFixPending = true;
+    QTimer::singleShot(0, this, &MainWindow::FixPreviewAspect);
+}
+
+void MainWindow::FixPreviewAspect()
+{
+    m_previewAspectFixPending = false;
+
+    // 최대화/전체화면에서는 창 크기를 바꿀 수 없으므로 검은 여백으로 비율만 지킨다.
+    if (m_preview == nullptr || !isVisible() || isMaximized() || isFullScreen() || isMinimized())
+    {
+        m_lastWindowSize = size();
+        return;
+    }
+
+    const QSize pv = m_preview->size();
+    const QSize aspect = m_preview->Aspect();
+    const QSize changed = size() - m_lastWindowSize;
+
+    // 사용자가 세로만(또는 세로를 더 많이) 바꿨으면 세로 기준, 아니면 가로 기준으로 맞춘다.
+    // 창 크기는 그대로인데 프리뷰만 바뀐 경우(캘리브레이션 패널 표시 등)는 가로 기준.
+    QSize target;
+    if (std::abs(changed.height()) > std::abs(changed.width()))
+    {
+        target = QSize(qRound(pv.height() * static_cast<double>(aspect.width()) / aspect.height()), pv.height());
+    }
+    else
+    {
+        target = QSize(pv.width(), qRound(pv.width() * static_cast<double>(aspect.height()) / aspect.width()));
+    }
+
+    const QSize delta = target - pv;
+    // DPI 반올림 오차 정도는 무시한다(드래그 중 미세하게 흔들리지 않도록).
+    if (std::abs(delta.width()) > 2 || std::abs(delta.height()) > 2)
+    {
+        resize(size() + delta);
+    }
+
+    m_lastWindowSize = size();
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event)
@@ -490,6 +603,10 @@ void MainWindow::BuildUi()
     m_btnStartStop = new QPushButton(this);
     m_btnPauseResume = new QPushButton(this);
     m_btnRecordSave = new QPushButton(this);
+    // 항목 텍스트는 RetranslateUi에서 채운다(인덱스 0 = PNG 프레임, 1 = RAW).
+    m_comboRecordFormat = new QComboBox(this);
+    m_comboRecordFormat->addItem(QString());
+    m_comboRecordFormat->addItem(QString());
     m_labelStateCaption = new QLabel(this);
     m_labelState = new QLabel(QStringLiteral("IDLE"), this);
     m_labelState->setStyleSheet(QStringLiteral("font-weight: bold;"));
@@ -497,6 +614,7 @@ void MainWindow::BuildUi()
     controlLayout->addWidget(m_btnStartStop);
     controlLayout->addWidget(m_btnPauseResume);
     controlLayout->addWidget(m_btnRecordSave);
+    controlLayout->addWidget(m_comboRecordFormat);
     controlLayout->addStretch();
     controlLayout->addWidget(m_labelStateCaption);
     controlLayout->addWidget(m_labelState);
@@ -518,16 +636,15 @@ void MainWindow::BuildUi()
     // --- Preview + log ---
     auto* bodyLayout = new QHBoxLayout();
 
-    m_labelPreview = new QLabel(this);
-    m_labelPreview->setMinimumSize(480, 360);
-    m_labelPreview->setAlignment(Qt::AlignCenter);
-    m_labelPreview->setStyleSheet(QStringLiteral("background-color: black;"));
-    m_labelPreview->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    // 프리뷰는 카메라 비율을 유지한다. 실제 카메라 해상도는 첫 프레임이 오면 DrawFrame에서 다시 맞춘다.
+    m_preview = new PreviewWidget(this);
+    m_preview->SetAspect(QSize(WIDTH, HEIGHT));
+    m_preview->SetResizedCallback([this]() { SchedulePreviewAspectFix(); });
 
     m_listLog = new QListWidget(this);
     m_listLog->setMaximumWidth(320);
 
-    bodyLayout->addWidget(m_labelPreview, 1);
+    bodyLayout->addWidget(m_preview, 1);
     bodyLayout->addWidget(m_listLog);
 
     root->addLayout(bodyLayout, 1);
@@ -629,6 +746,8 @@ void MainWindow::UpdateRunButtons()
         ? Tr(QStringLiteral("Save"), QStringLiteral("저장"))
         : Tr(QStringLiteral("Record"), QStringLiteral("녹화")));
     m_btnRecordSave->setEnabled(m_liveMode && m_runState != RunState::Idle);
+    // 녹화 중에는 형식을 바꿀 수 없다(이미 PNG/RAW 중 하나로 쓰고 있으므로).
+    m_comboRecordFormat->setEnabled(!m_manualRecording);
 }
 
 QString MainWindow::Tr(const QString& en, const QString& ko) const
@@ -843,15 +962,31 @@ void MainWindow::RetranslateUi()
             "공 위치를 다시 평가하는 주기입니다.")));
 
     m_labelStateCaption->setText(Tr(QStringLiteral("State:"), QStringLiteral("상태:")));
+    m_comboRecordFormat->setItemText(0, Tr(QStringLiteral("Frames (PNG)"), QStringLiteral("프레임 (PNG)")));
+    m_comboRecordFormat->setItemText(1, Tr(QStringLiteral("RAW"), QStringLiteral("RAW")));
+    m_comboRecordFormat->setToolTip(Tr(
+        QStringLiteral("Recording format. Frames: saves each rendered preview frame as PNG into a manual_* folder. "
+                       "RAW: saves the camera's original event stream as a manual_*.raw file (can be replayed in RAW file mode)."),
+        QStringLiteral("녹화 형식. 프레임: 화면에 그린 프레임을 manual_* 폴더에 PNG로 저장. "
+                       "RAW: 카메라 원본 이벤트를 manual_*.raw 파일로 저장(RAW 파일 모드에서 다시 재생 가능).")));
 
     UpdateRunButtons();
 }
 
 void MainWindow::DrawFrame(const cv::Mat& bgrFrame)
 {
-    if (bgrFrame.empty() || bgrFrame.type() != CV_8UC3 || m_labelPreview == nullptr)
+    if (bgrFrame.empty() || bgrFrame.type() != CV_8UC3 || m_preview == nullptr)
     {
         return;
+    }
+
+    // 카메라(또는 RAW 파일)의 실제 해상도가 지금 비율과 다르면 프리뷰 비율을 바꾸고 창을 맞춘다.
+    // 스로틀보다 먼저 확인해서 첫 프레임에 바로 반영되게 한다.
+    const QSize frameSize(bgrFrame.cols, bgrFrame.rows);
+    if (frameSize != m_preview->Aspect())
+    {
+        m_preview->SetAspect(frameSize);
+        FitWindowToCamera();
     }
 
     // 페인트 throttle: 워커가 올리는 프레임 속도(최대 100fps)를 다 그리면 UI가 뒤처져 큐가 쌓이므로,
@@ -868,9 +1003,8 @@ void MainWindow::DrawFrame(const cv::Mat& bgrFrame)
 
     const QImage image(safe.data, safe.cols, safe.rows, static_cast<int>(safe.step), QImage::Format_RGB888);
 
-    m_previewPixmap = QPixmap::fromImage(image.rgbSwapped());
-    m_labelPreview->setPixmap(m_previewPixmap.scaled(
-        m_labelPreview->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    // 스케일은 PreviewWidget이 그릴 때 위젯 크기에 맞춰 한다(창 크기를 바꿔도 즉시 반영).
+    m_preview->SetImage(QPixmap::fromImage(image.rgbSwapped()));
 }
 
 lli MainWindow::SliderValueToTimestamp(int value) const
@@ -998,30 +1132,51 @@ void MainWindow::onRecordSaveClicked()
 
 void MainWindow::StartManualRecord()
 {
-    // 자동 샷 캡처(shot_*)와 구분되도록 별도 폴더(manual_*)에 저장한다.
+    // 자동 샷 캡처(shot_*)와 구분되도록 manual_* 이름으로 저장한다.
     const QDateTime now = QDateTime::currentDateTime();
-    const QString folder = QStringLiteral("%1/manual_%2")
+    const QString base = QStringLiteral("%1/manual_%2")
         .arg(m_outputDir)
         .arg(now.toString(QStringLiteral("yyyyMMdd_HHmmss")));
+    const bool raw = m_comboRecordFormat->currentIndex() == 1;
 
     std::error_code ec;
     fs::create_directories(ToNativePath(m_outputDir), ec);
-    fs::create_directories(ToNativePath(folder), ec);
+
+    QString target;
+    if (raw)
+    {
+        // RAW: 카메라 원본 이벤트를 SDK가 직접 파일로 기록한다(프레임 콜백과 무관).
+        target = base + QStringLiteral(".raw");
+        if (!m_stream.StartRecording(target.toStdString()))
+        {
+            AppendLog(QStringLiteral("RAW recording failed to start: %1")
+                .arg(QString::fromStdString(m_stream.LastError())));
+            return;
+        }
+    }
+    else
+    {
+        target = base;
+        fs::create_directories(ToNativePath(target), ec);
+    }
 
     // 녹화 상태는 워커 스레드(SaveManualFrame)도 읽으므로 m_procMutex로 보호한다.
     {
         std::lock_guard<std::mutex> lock(m_procMutex);
-        m_manualRecordDir = folder;
+        m_manualRecordDir = target;
         m_manualRecordFrameIndex = 0;
+        m_manualRecordRaw = raw;
         m_manualRecording = true;
     }
 
-    AppendLog(QStringLiteral("Manual recording started: %1").arg(folder));
+    AppendLog(QStringLiteral("Manual recording started (%1): %2")
+        .arg(raw ? QStringLiteral("RAW") : QStringLiteral("PNG"))
+        .arg(target));
 }
 
 void MainWindow::SaveManualFrame(const cv::Mat& bgrFrame)
 {
-    if (!m_manualRecording || bgrFrame.empty())
+    if (!m_manualRecording || m_manualRecordRaw || bgrFrame.empty())
     {
         return;
     }
@@ -1039,6 +1194,7 @@ void MainWindow::StopManualRecord()
 {
     int frames = 0;
     QString dir;
+    bool raw = false;
     {
         std::lock_guard<std::mutex> lock(m_procMutex);
         if (!m_manualRecording)
@@ -1048,6 +1204,21 @@ void MainWindow::StopManualRecord()
         m_manualRecording = false;
         frames = m_manualRecordFrameIndex;
         dir = m_manualRecordDir;
+        raw = m_manualRecordRaw;
+        m_manualRecordRaw = false;
+    }
+
+    if (raw)
+    {
+        // 스트림을 멈추기(m_stream.Stop) 전에 호출돼야 파일이 정상적으로 닫힌다.
+        // StopStream과 closeEvent는 m_stream.Stop() 전에 이 함수를 부른다.
+        if (!m_stream.StopRecording())
+        {
+            AppendLog(QStringLiteral("RAW recording stop reported an error: %1")
+                .arg(QString::fromStdString(m_stream.LastError())));
+        }
+        AppendLog(QStringLiteral("Manual recording saved (RAW): %1").arg(dir));
+        return;
     }
 
     AppendLog(QStringLiteral("Manual recording saved: %1 frame(s) to %2")
@@ -1350,8 +1521,7 @@ void MainWindow::StopStream(const QString& logMessage)
     UpdateSourceBox();
 
     // 처음(까만 화면)으로 되돌린다.
-    m_previewPixmap = QPixmap();
-    m_labelPreview->setPixmap(QPixmap());
+    m_preview->Clear();
 
     AppendLog(logMessage);
 }
